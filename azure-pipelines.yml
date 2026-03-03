@@ -1,0 +1,118 @@
+# azure-pipelines.yml
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+
+variables:
+  # Azure Container Registry
+  acrName: "$(ACR_NAME)"          # Set in Pipeline Variables
+  acrLoginServer: "$(ACR_NAME).azurecr.io"
+  imageRepository: "myapp"
+  dockerfilePath: "Dockerfile"
+
+  # AKS
+  aksResourceGroup: "$(AKS_RESOURCE_GROUP)"   # Set in Pipeline Variables
+  aksClusterName: "$(AKS_CLUSTER_NAME)"       # Set in Pipeline Variables
+  k8sNamespace: "default"
+
+  # Tag with build ID for traceability
+  imageTag: "$(Build.BuildId)"
+
+stages:
+  # ─────────────────────────────────────────────
+  # STAGE 1: Build & Push Docker Image
+  # ─────────────────────────────────────────────
+  - stage: Build
+    displayName: "Build & Push to ACR"
+    jobs:
+      - job: BuildAndPush
+        displayName: "Docker Build & Push"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: Docker@2
+            displayName: "Login to ACR"
+            inputs:
+              command: login
+              containerRegistry: "$(ACR_SERVICE_CONNECTION)"  # Set in Pipeline Variables
+
+          - task: Docker@2
+            displayName: "Build Docker Image"
+            inputs:
+              command: build
+              repository: "$(acrLoginServer)/$(imageRepository)"
+              dockerfile: "$(dockerfilePath)"
+              tags: |
+                $(imageTag)
+                latest
+
+          - task: Docker@2
+            displayName: "Push Image to ACR"
+            inputs:
+              command: push
+              repository: "$(acrLoginServer)/$(imageRepository)"
+              tags: |
+                $(imageTag)
+                latest
+
+  # ─────────────────────────────────────────────
+  # STAGE 2: Deploy to AKS
+  # ─────────────────────────────────────────────
+  - stage: Deploy
+    displayName: "Deploy to AKS"
+    dependsOn: Build
+    condition: succeeded()
+    jobs:
+      - deployment: DeployToAKS
+        displayName: "Deploy to Kubernetes"
+        pool:
+          vmImage: "ubuntu-latest"
+        environment: "production"   # Links to Azure DevOps Environment (enables approvals)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: "Get AKS Credentials"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"  # Set in Pipeline Variables
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az aks get-credentials \
+                        --resource-group $(aksResourceGroup) \
+                        --name $(aksClusterName) \
+                        --overwrite-existing
+
+                - script: |
+                    # Substitute variables in the deployment manifest
+                    sed -i "s|\$(ACR_NAME)|$(acrName)|g" k8s/deployment.yaml
+                    sed -i "s|\$(IMAGE_TAG)|$(imageTag)|g" k8s/deployment.yaml
+                    cat k8s/deployment.yaml   # Print for debugging
+                  displayName: "Substitute manifest variables"
+
+                - task: Kubernetes@1
+                  displayName: "Apply K8s Manifests"
+                  inputs:
+                    connectionType: "Azure Resource Manager"
+                    azureSubscriptionEndpoint: "$(AZURE_SERVICE_CONNECTION)"
+                    azureResourceGroup: "$(aksResourceGroup)"
+                    kubernetesCluster: "$(aksClusterName)"
+                    namespace: "$(k8sNamespace)"
+                    command: apply
+                    arguments: "-f k8s/deployment.yaml"
+
+                - task: Kubernetes@1
+                  displayName: "Verify Rollout"
+                  inputs:
+                    connectionType: "Azure Resource Manager"
+                    azureSubscriptionEndpoint: "$(AZURE_SERVICE_CONNECTION)"
+                    azureResourceGroup: "$(aksResourceGroup)"
+                    kubernetesCluster: "$(aksClusterName)"
+                    namespace: "$(k8sNamespace)"
+                    command: rollout
+                    arguments: "status deployment/myapp --timeout=120s"
